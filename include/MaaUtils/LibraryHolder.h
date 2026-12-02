@@ -3,7 +3,10 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
-#include <utility>
+
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 #define BOOST_DLL_USE_STD_FS 1
 #include <boost/dll.hpp>
@@ -19,25 +22,25 @@ template <typename T>
 class LibraryHolder
 {
 public:
+    // Exported functions remain valid for the lifetime of this module.
     class Module
     {
     public:
-        bool load_library(const std::filesystem::path& libname)
+        explicit Module(const std::filesystem::path& libname)
         {
             std::error_code ec;
-            auto path = std::filesystem::canonical(libname, ec);
+            path_ = std::filesystem::canonical(libname, ec);
             if (ec) {
                 LogError << "Failed to resolve library path" << VAR(libname) << VAR(ec.message());
-                return false;
+                return;
             }
-            boost::dll::shared_library library;
-            if (!load_module(library, path, boost::dll::load_mode::rtld_now | boost::dll::load_mode::load_with_altered_search_path)) {
-                return false;
-            }
-            path_ = std::move(path);
-            module_ = std::move(library);
-            return true;
+            load_module(module_, path_, boost::dll::load_mode::rtld_now | boost::dll::load_mode::load_with_altered_search_path);
         }
+
+        Module(const Module&) = delete;
+        Module& operator=(const Module&) = delete;
+
+        explicit operator bool() const { return module_.is_loaded(); }
 
         template <typename FuncT>
         FuncT* get_function(const std::string& func_name) const
@@ -48,9 +51,14 @@ public:
             if (func) {
                 std::error_code ec;
                 const auto location = boost::dll::symbol_location_ptr(func, ec);
-                if (ec || !std::filesystem::equivalent(path_, location, ec)) {
-                    LogError << "Function is not exported by the requested library" << VAR(func_name) << VAR(path_) << VAR(location);
-                    return nullptr;
+                if (location != path_) {
+                    // A library already loaded under another name has the same handle, even after its file is removed.
+                    const auto mode = static_cast<boost::dll::load_mode::type>(RTLD_NOLOAD) | boost::dll::load_mode::search_system_folders;
+                    const boost::dll::shared_library owner(location, ec, mode);
+                    if (ec || owner != module_) {
+                        LogError << "Function is not exported by the requested library" << VAR(func_name) << VAR(path_) << VAR(location);
+                        return nullptr;
+                    }
                 }
             }
 #endif
