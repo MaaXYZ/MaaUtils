@@ -2,7 +2,11 @@
 
 #include <filesystem>
 #include <mutex>
-#include <type_traits>
+#include <string>
+
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 #define BOOST_DLL_USE_STD_FS 1
 #include <boost/dll.hpp>
@@ -13,11 +17,59 @@
 
 MAA_NS_BEGIN
 
-// template for ref_count
+// Tagged callers share a reference-counted library. Use a Module for each runtime-selected library.
 template <typename T>
 class LibraryHolder
 {
 public:
+    // Exported functions remain valid for the lifetime of this module.
+    class Module
+    {
+    public:
+        explicit Module(const std::filesystem::path& libname)
+        {
+            std::error_code ec;
+            path_ = std::filesystem::canonical(libname, ec);
+            if (ec) {
+                LogError << "Failed to resolve library path" << VAR(libname) << VAR(ec.message());
+                return;
+            }
+            load_module(module_, path_, boost::dll::load_mode::rtld_now | boost::dll::load_mode::load_with_altered_search_path);
+        }
+
+        Module(const Module&) = delete;
+        Module& operator=(const Module&) = delete;
+
+        explicit operator bool() const { return module_.is_loaded(); }
+
+        template <typename FuncT>
+        FuncT* get_function(const std::string& func_name) const
+        {
+            auto* func = find_function<FuncT>(module_, func_name, path_);
+#ifndef _WIN32
+            // dlsym also searches dependencies. Only accept the requested module's own exports.
+            if (func) {
+                std::error_code ec;
+                const auto location = boost::dll::symbol_location_ptr(func, ec);
+                if (location != path_) {
+                    // A library already loaded under another name has the same handle, even after its file is removed.
+                    const auto mode = static_cast<boost::dll::load_mode::type>(RTLD_NOLOAD) | boost::dll::load_mode::search_system_folders;
+                    const boost::dll::shared_library owner(location, ec, mode);
+                    if (ec || owner != module_) {
+                        LogError << "Function is not exported by the requested library" << VAR(func_name) << VAR(path_) << VAR(location);
+                        return nullptr;
+                    }
+                }
+            }
+#endif
+            return func;
+        }
+
+    private:
+        std::filesystem::path path_;
+        boost::dll::shared_library module_;
+    };
+
     virtual ~LibraryHolder();
 
     static bool load_library(const std::filesystem::path& libname);
@@ -30,6 +82,29 @@ protected:
     LibraryHolder() = default;
 
 private:
+    static bool load_module(boost::dll::shared_library& module, const std::filesystem::path& libname, boost::dll::load_mode::type mode)
+    {
+        LogInfo << "Loading library" << VAR(libname);
+        std::error_code ec;
+        module.load(libname, ec, mode);
+        if (ec) {
+            LogError << "Failed to load library" << VAR(libname) << VAR(ec.message());
+            return false;
+        }
+        return true;
+    }
+
+    template <typename FuncT>
+    static FuncT*
+        find_function(const boost::dll::shared_library& module, const std::string& func_name, const std::filesystem::path& libname)
+    {
+        if (!module.has(func_name)) {
+            LogError << "Failed to find exported function" << VAR(func_name) << VAR(libname);
+            return nullptr;
+        }
+        return &module.get<FuncT>(func_name);
+    }
+
     inline static std::filesystem::path libname_;
     inline static std::mutex mutex_;
 
@@ -62,19 +137,7 @@ inline bool LibraryHolder<T>::load_library(const std::filesystem::path& libname)
         return true;
     }
 
-    LogInfo << "Loading library" << VAR(libname);
-
-    boost::dll::fs::error_code ec;
-    module_.load(libname, ec, boost::dll::load_mode::append_decorations | boost::dll::load_mode::search_system_folders);
-
-    if (ec) {
-        auto message = ec.message();
-        LogError << "Failed to load library" << VAR(libname) << VAR(message);
-        return false;
-    }
-
-    if (!module_.is_loaded()) {
-        LogError << "Failed to load library" << VAR(libname);
+    if (!load_module(module_, libname, boost::dll::load_mode::append_decorations | boost::dll::load_mode::search_system_folders)) {
         return false;
     }
 
@@ -87,9 +150,8 @@ inline bool LibraryHolder<T>::load_library(const std::filesystem::path& libname)
 template <typename T>
 inline void LibraryHolder<T>::unload_library()
 {
-    LogFunc << VAR(libname_);
-
     std::unique_lock lock(mutex_);
+    LogFunc << VAR(libname_);
 
     if (!module_.is_loaded()) {
         LogDebug << "LibraryHolder already unloaded";
@@ -119,12 +181,7 @@ inline boost::function<FuncT> LibraryHolder<T>::get_function(const std::string& 
         return {};
     }
 
-    if (!module_.has(func_name)) {
-        LogError << "Failed to find exported function" << VAR(func_name);
-        return {};
-    }
-
-    return module_.get<FuncT>(func_name);
+    return find_function<FuncT>(module_, func_name, libname_);
 }
 
 MAA_NS_END
