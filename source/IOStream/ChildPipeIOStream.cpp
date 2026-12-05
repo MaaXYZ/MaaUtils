@@ -4,6 +4,16 @@
 #include "MaaUtils/Logger.h"
 #include "MaaUtils/Time.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <system_error>
+#include <thread>
+#include <tuple>
+
+#ifdef _WIN32
+#include "MaaUtils/SafeWindows.hpp"
+#endif
+
 #if MAAUTILS_HAS_BOOST_PROCESS && !defined(_WIN32)
 #include <cerrno>
 #include <fcntl.h>
@@ -145,7 +155,15 @@ ChildPipeIOStream::ChildPipeIOStream(const std::filesystem::path& exec, const st
 
 ChildPipeIOStream::~ChildPipeIOStream()
 {
-    release();
+    try {
+        std::ignore = release();
+    }
+    catch (const std::exception& e) {
+        LogError << "ChildPipeIOStream destructor failed to release child" << VAR(exec_) << e.what();
+    }
+    catch (...) {
+        LogError << "ChildPipeIOStream destructor failed to release child with unknown error" << VAR(exec_);
+    }
 }
 
 bool ChildPipeIOStream::write(std::string_view data)
@@ -161,20 +179,77 @@ bool ChildPipeIOStream::write(std::string_view data)
 
 bool ChildPipeIOStream::release()
 {
-    auto start_time = std::chrono::steady_clock::now();
     using namespace std::chrono_literals;
-    while (child_.running() && duration_since(start_time) < 100ms) {
-        std::this_thread::yield();
+    constexpr auto kGrace = 100ms;
+
+    const auto start_time = std::chrono::steady_clock::now();
+    std::error_code ec;
+
+    // Fast path: probe once with an error code so an already exited child is reaped without waiting.
+    bool still_running = child_.running(ec);
+    if (ec) {
+        LogError << "failed to query child state" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+        ec.clear();
     }
 
-    if (child_.running()) {
-        child_.terminate();
-    }
-    else {
-        child_.wait();
+    if (still_running) {
+#ifdef _WIN32
+        // Block on the process handle instead of yielding: the kernel wakes this thread when the child
+        // exits, so a suspended child costs no CPU and an early exit is noticed without polling.
+        while (duration_since(start_time) < kGrace) {
+            const auto remaining = kGrace - duration_since(start_time);
+            if (::WaitForSingleObject(child_.native_handle(), static_cast<DWORD>(remaining.count())) != WAIT_TIMEOUT) {
+                break;
+            }
+        }
+#else
+        // Sleep instead of yield: yielding keeps the caller runnable for the whole grace period and burns
+        // a core for every child that outlives it. The 1/2/4/5... ms backoff keeps the exit detection
+        // latency around a few milliseconds and the number of wakeups per release at about twenty.
+        auto backoff = 1ms;
+        while (still_running && duration_since(start_time) < kGrace) {
+            const auto remaining = kGrace - duration_since(start_time);
+            std::this_thread::sleep_for(std::min(backoff, remaining));
+            backoff = std::min(backoff * 2, 5ms);
+            const bool running = child_.running(ec);
+            if (ec) {
+                LogError << "failed to query child state" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+                ec.clear();
+                // Unknown state: keep treating the child as running so terminate() probes it again.
+                break;
+            }
+            still_running = running;
+        }
+#endif
+        // Probe once more: an exit racing with the last wait segment must be reaped with its real exit
+        // code instead of being reported as a killed child.
+        if (still_running) {
+            still_running = child_.running(ec);
+            if (ec) {
+                LogError << "failed to query child state" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+                ec.clear();
+                still_running = true;
+            }
+        }
     }
 
-    int code = child_.exit_code();
+    if (still_running) {
+        child_.terminate(ec);
+        if (ec) {
+            LogError << "failed to terminate child" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+            ec.clear();
+        }
+    }
+
+    // terminate() already reaps the direct child on POSIX and wait() is then a no-op. Waiting explicitly
+    // keeps the no-zombie guarantee independent of that implementation detail.
+    child_.wait(ec);
+    if (ec) {
+        LogError << "failed to reap child" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+        ec.clear();
+    }
+
+    const int code = child_.exit_code();
 
     if (code != 0) {
         LogWarn << "child exit with" << code << VAR(exec_) << VAR(args_) << VAR(child_.id());
@@ -223,7 +298,7 @@ std::string ChildPipeIOStream::read_once(size_t max_count, duration_t timeout)
     return std::string(buffer_.get(), read);
 #else
     if (count == 0 || !is_open()) {
-        return { };
+        return {};
     }
 
     // Wait for the remaining deadline, or indefinitely for an unbounded read.
@@ -234,13 +309,13 @@ std::string ChildPipeIOStream::read_once(size_t max_count, duration_t timeout)
         timeout == duration_t::max() ? -1 : static_cast<int>(std::min<duration_t::rep>(timeout.count(), std::numeric_limits<int>::max()));
     const int ready = poll(&descriptor, 1, wait_ms);
     if (ready == 0 || (ready < 0 && errno == EINTR)) {
-        return { };
+        return {};
     }
     if (ready < 0) {
         const int error = errno;
         LogError << "poll child stdout failed" << VAR(error) << VAR(child_.id());
         pin_.setstate(std::ios::badbit);
-        return { };
+        return {};
     }
 
     // POLLHUP may accompany unread data. Drain it before marking EOF.
@@ -256,7 +331,7 @@ std::string ChildPipeIOStream::read_once(size_t max_count, duration_t timeout)
         LogError << "read child stdout failed" << VAR(error) << VAR(child_.id());
         pin_.setstate(std::ios::badbit);
     }
-    return { };
+    return {};
 #endif
 }
 #else
@@ -299,12 +374,12 @@ bool ChildPipeIOStream::eof() const
 
 std::string ChildPipeIOStream::read_once(size_t)
 {
-    return { };
+    return {};
 }
 
 std::string ChildPipeIOStream::read_once(size_t, duration_t)
 {
-    return { };
+    return {};
 }
 #endif
 
