@@ -29,7 +29,8 @@ target_compile_definitions(child_pipe_test PRIVATE BOOST_PROCESS_VERSION=1)
 target_link_libraries(child_pipe_test PRIVATE Threads::Threads)
 target_compile_options(child_pipe_test PRIVATE -Wall -Wextra -Werror -Wpedantic)
 
-foreach(case silent partial delimiter_timeout binary count delimiter long_delimiter resume continuous eof nonzero inherited_stdout interrupted echo empty idle idle_until no_read)
+foreach(case silent partial delimiter_timeout binary count delimiter long_delimiter resume continuous eof nonzero inherited_stdout interrupted echo empty idle idle_until no_read
+              release_low_cpu release_fast_exit release_idempotent)
     add_test(NAME pipe_${case} COMMAND child_pipe_test ${case})
     set_tests_properties(pipe_${case} PROPERTIES TIMEOUT 8)
 endforeach()
