@@ -186,19 +186,36 @@ bool ChildPipeIOStream::release()
     std::error_code ec;
 
     // Fast path: probe once with an error code so an already exited child is reaped without waiting.
+    // A failed probe means the state is unknown, so treat the child as running: terminate() below probes
+    // again and the bounded wait cannot block forever on a child that never exits.
     bool still_running = child_.running(ec);
     if (ec) {
-        LogError << "failed to query child state" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+        LogError << "failed to query child state; treating it as running" << VAR(ec.message()) << VAR(exec_) << VAR(child_.id());
         ec.clear();
+        still_running = true;
     }
 
     if (still_running) {
 #ifdef _WIN32
         // Block on the process handle instead of yielding: the kernel wakes this thread when the child
         // exits, so a suspended child costs no CPU and an early exit is noticed without polling.
-        while (duration_since(start_time) < kGrace) {
-            const auto remaining = kGrace - duration_since(start_time);
-            if (::WaitForSingleObject(child_.native_handle(), static_cast<DWORD>(remaining.count())) != WAIT_TIMEOUT) {
+        while (true) {
+            const auto elapsed = duration_since(start_time);
+            if (elapsed >= kGrace) {
+                break;
+            }
+            // Recompute the remaining budget right before converting it: a negative conversion would
+            // become a huge DWORD timeout and wait far past the grace period.
+            const auto remaining_ms = (kGrace - elapsed).count();
+            const DWORD timeout_ms = static_cast<DWORD>(remaining_ms > 0 ? remaining_ms : 1);
+            const DWORD wait_result = ::WaitForSingleObject(child_.native_handle(), timeout_ms);
+            if (wait_result == WAIT_OBJECT_0) {
+                break;
+            }
+            if (wait_result != WAIT_TIMEOUT) {
+                const auto error = ::GetLastError();
+                LogError << "failed to wait for child exit; sleeping out the grace period" << VAR(error) << VAR(exec_) << VAR(child_.id());
+                std::this_thread::sleep_for(kGrace - duration_since(start_time));
                 break;
             }
         }
@@ -213,9 +230,10 @@ bool ChildPipeIOStream::release()
             backoff = std::min(backoff * 2, 5ms);
             const bool running = child_.running(ec);
             if (ec) {
-                LogError << "failed to query child state" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+                LogError << "failed to query child state" << VAR(ec.message()) << VAR(exec_) << VAR(child_.id());
                 ec.clear();
                 // Unknown state: keep treating the child as running so terminate() probes it again.
+                still_running = true;
                 break;
             }
             still_running = running;
@@ -226,27 +244,63 @@ bool ChildPipeIOStream::release()
         if (still_running) {
             still_running = child_.running(ec);
             if (ec) {
-                LogError << "failed to query child state" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+                LogError << "failed to query child state" << VAR(ec.message()) << VAR(exec_) << VAR(child_.id());
                 ec.clear();
                 still_running = true;
             }
         }
     }
 
+    bool terminate_failed = false;
     if (still_running) {
         child_.terminate(ec);
         if (ec) {
-            LogError << "failed to terminate child" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+            LogError << "failed to terminate child" << VAR(ec.message()) << VAR(exec_) << VAR(child_.id());
             ec.clear();
+            terminate_failed = true;
         }
     }
 
-    // terminate() already reaps the direct child on POSIX and wait() is then a no-op. Waiting explicitly
-    // keeps the no-zombie guarantee independent of that implementation detail.
+    // Reaping. wait() on an already exited child is a no-op, and terminate() on POSIX only signals, so the
+    // explicit wait keeps the no-zombie guarantee independent of the platform detail. If terminate failed
+    // the child may still run: poll a bounded second grace (Boost.Process v1 wait_for is deprecated and
+    // unreliable) instead of blocking forever, then give up instead of hanging the caller.
+    bool reaped = true;
+    if (terminate_failed) {
+        bool exited = false;
+        auto backoff = 1ms;
+        const auto deadline = std::chrono::steady_clock::now() + kGrace;
+        while (true) {
+            const bool running = child_.running(ec);
+            if (ec) {
+                LogError << "failed to query child state after terminate failure" << VAR(ec.message()) << VAR(exec_) << VAR(child_.id());
+                ec.clear();
+                break;
+            }
+            if (!running) {
+                exited = true;
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                break;
+            }
+            const auto remaining = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now), 1ms);
+            std::this_thread::sleep_for(std::min(backoff, remaining));
+            backoff = std::min(backoff * 2, 5ms);
+        }
+        reaped = exited;
+        if (!reaped) {
+            LogError << "child still running after terminate failure; returning failure without blocking" << VAR(exec_) << VAR(child_.id());
+            return false;
+        }
+    }
+
     child_.wait(ec);
     if (ec) {
-        LogError << "failed to reap child" << VAR(ec.message()) << VAR(exec_) << VAR(args_) << VAR(child_.id());
+        LogError << "failed to reap child" << VAR(ec.message()) << VAR(exec_) << VAR(child_.id());
         ec.clear();
+        return false;
     }
 
     const int code = child_.exit_code();
