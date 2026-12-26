@@ -3,6 +3,7 @@ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 option(BUILD_MAA_UTILS "build maa utils" ON)
+option(MAAUTILS_FIND_ORT "find fastdeploy_ppocr and ONNXRuntime" ON)
 option(WITH_RPATH_LIBRARY "with rpath library for linux" ${LINUX})
 
 if(WITH_RPATH_LIBRARY AND NOT DEFINED RPATH_LIBRARY_INSTALL_DIR)
@@ -15,7 +16,9 @@ set(Boost_NO_WARN_NEW_VERSIONS ON)
 set(MAAUTILS_DIR ${CMAKE_CURRENT_LIST_DIR})
 
 list(APPEND CMAKE_MODULE_PATH "${MAAUTILS_DIR}/cmake/modules")
-set(MAADEPS_DIR ${MAAUTILS_DIR}/MaaDeps)
+if(NOT DEFINED MAADEPS_DIR)
+    set(MAADEPS_DIR ${MAAUTILS_DIR}/MaaDeps)
+endif()
 include(${MAADEPS_DIR}/maadeps.cmake)
 
 # Basic compile and link configuration
@@ -26,8 +29,10 @@ include(${MAAUTILS_DIR}/cmake/version.cmake)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(Boost REQUIRED CONFIG COMPONENTS system regex)
 find_package(ZLIB REQUIRED)
-find_package(fastdeploy_ppocr REQUIRED)
-find_package(ONNXRuntime REQUIRED)
+if(MAAUTILS_FIND_ORT)
+    find_package(fastdeploy_ppocr REQUIRED)
+    find_package(ONNXRuntime REQUIRED)
+endif()
 
 find_program(CCACHE_PROG ccache)
 
