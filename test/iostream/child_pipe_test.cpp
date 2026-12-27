@@ -8,6 +8,7 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
@@ -18,6 +19,18 @@ static void require(bool value, const char* message)
     if (!value) {
         throw std::runtime_error(message);
     }
+}
+
+static long thread_cpu_us()
+{
+    timespec now {};
+    require(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) == 0, "cannot read thread CPU clock");
+    return static_cast<long>(now.tv_sec) * 1000 * 1000 + static_cast<long>(now.tv_nsec) / 1000;
+}
+
+static long wall_ms(const std::chrono::steady_clock::time_point& start)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 }
 
 static std::string payload()
@@ -72,6 +85,18 @@ static int child(const std::string& mode)
     else if (mode == "empty") {
         return 0;
     }
+    else if (mode == "release_low_cpu" || mode == "release_idempotent_killed") {
+        // Still running when release() runs out of grace: release() must terminate and reap it.
+        std::this_thread::sleep_for(2s);
+    }
+    else if (mode == "release_fast_exit") {
+        // Exits within milliseconds of the first output: release() must not wait out its grace period.
+        std::cout << "ok" << std::flush;
+        std::this_thread::sleep_for(10ms);
+    }
+    else if (mode == "release_idempotent_normal") {
+        return 0;
+    }
     else if (mode == "idle" || mode == "idle_until") {
         std::this_thread::sleep_for(300ms);
         std::cout << "ready\ntail";
@@ -101,14 +126,89 @@ static int child(const std::string& mode)
     return 0;
 }
 
+static void require_no_children()
+{
+    // Direct children must have been reaped, including forced termination.
+    int status = 0;
+    require(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, "child was not reaped");
+}
+
+static void run_release_low_cpu(const std::filesystem::path& executable)
+{
+    ChildPipeIOStream stream(executable, std::vector<std::string> { "--child", "release_low_cpu" });
+    const auto start = std::chrono::steady_clock::now();
+    const long cpu_start_us = thread_cpu_us();
+    const bool success = stream.release();
+    const long cpu_us = thread_cpu_us() - cpu_start_us;
+    const long elapsed_ms = wall_ms(start);
+    std::cout << "release_low_cpu: wall_ms=" << elapsed_ms << " cpu_us=" << cpu_us << " success=" << success << std::endl;
+
+    require(!success, "terminated child was reported as successful");
+    require(!stream.running(), "child survived release");
+    require(elapsed_ms >= 80, "release returned before the grace period for a running child");
+    require(elapsed_ms < 700, "release blocked far longer than the grace period");
+    require(cpu_us < 20 * 1000, "release busy-spun instead of sleeping");
+}
+
+static void run_release_fast_exit(const std::filesystem::path& executable)
+{
+    ChildPipeIOStream stream(executable, std::vector<std::string> { "--child", "release_fast_exit" });
+    require(stream.read() == "ok", "fast-exit child output was lost");
+    require(stream.eof(), "fast-exit child stdout completion was not detected");
+
+    const auto start = std::chrono::steady_clock::now();
+    const bool success = stream.release();
+    const long elapsed_ms = wall_ms(start);
+    std::cout << "release_fast_exit: wall_ms=" << elapsed_ms << " success=" << success << std::endl;
+
+    require(success, "successful child exit was reported as a failure");
+    require(!stream.running(), "child survived release");
+    require(elapsed_ms < 80, "release waited out the grace period for an exited child");
+}
+
+static void run_release_idempotent(const std::filesystem::path& executable)
+{
+    {
+        ChildPipeIOStream stream(executable, std::vector<std::string> { "--child", "release_idempotent_normal" });
+        require(stream.read().empty(), "normal exit child produced unexpected output");
+        const bool first = stream.release();
+        const bool second = stream.release();
+        std::cout << "release_idempotent: normal first=" << first << " second=" << second << std::endl;
+        require(first && second, "repeated release lost the successful exit result");
+        require(!stream.running(), "child survived repeated release");
+    }
+    {
+        ChildPipeIOStream stream(executable, std::vector<std::string> { "--child", "release_idempotent_killed" });
+        const bool first = stream.release();
+        const bool second = stream.release();
+        std::cout << "release_idempotent: killed first=" << first << " second=" << second << std::endl;
+        require(!first && !second, "repeated release changed the terminated result");
+        require(!stream.running(), "child survived repeated release");
+    }
+}
+
 static void run(const std::filesystem::path& executable, const std::string& mode)
 {
+    if (mode == "release_low_cpu" || mode == "release_fast_exit" || mode == "release_idempotent") {
+        if (mode == "release_low_cpu") {
+            run_release_low_cpu(executable);
+        }
+        else if (mode == "release_fast_exit") {
+            run_release_fast_exit(executable);
+        }
+        else {
+            run_release_idempotent(executable);
+        }
+        require_no_children();
+        return;
+    }
+
     ChildPipeIOStream stream(executable, std::vector<std::string> { "--child", mode });
     if (mode == "echo") {
         require(stream.write("hello"), "writing to child stdin failed");
     }
     if (mode == "interrupted") {
-        struct sigaction action { };
+        struct sigaction action {};
         action.sa_handler = [](int) {
         };
         sigemptyset(&action.sa_mask);
@@ -158,7 +258,7 @@ static void run(const std::filesystem::path& executable, const std::string& mode
     }
     const auto elapsed = std::chrono::steady_clock::now() - start;
     if (mode == "interrupted") {
-        itimerval timer { };
+        itimerval timer {};
         require(setitimer(ITIMER_REAL, &timer, nullptr) == 0, "cannot stop signal timer");
     }
     std::cout << mode << ": read_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
@@ -219,9 +319,7 @@ static void run(const std::filesystem::path& executable, const std::string& mode
             require(elapsed >= 250ms && success, "unbounded read did not wait for the delayed writer");
         }
     }
-    // Direct children must have been reaped, including forced termination.
-    int status = 0;
-    require(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, "child was not reaped");
+    require_no_children();
 }
 
 int main(int argc, char** argv)
